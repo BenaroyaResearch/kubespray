@@ -1,0 +1,162 @@
+name: Build and Publish Ansible Image
+
+on:
+  push:
+    # Release branches are named for the upstream kubespray tag they carry
+    # (2.27.1, 2.28.1, ...), so a new one needs no edit here.
+    branches:
+      - master
+      - "[0-9]+.[0-9]+.[0-9]+"
+
+  pull_request:
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v2
+        with:
+          fetch-depth: 2
+
+      - name: Set up Python
+        uses: actions/setup-python@v2
+        with:
+          python-version: "3.11"
+
+      - name: downcase REPO
+        run: |
+          echo "OWNER=${GITHUB_REPOSITORY_OWNER,,}" >>${GITHUB_ENV}
+
+      - name: Install ansible-builder
+        # distlib: `ansible-galaxy collection build` needs it for galaxy.yml's
+        # manifest directives.
+        run: pip install ansible-builder ansible-core distlib
+
+      # The EE carries this commit's kubespray as an installed collection, so
+      # the image tag alone decides which kubespray AWX runs (DO-404).
+      # execution-environment.yml copies ee-collections/ into the image.
+      - name: Build the kubespray collection
+        run: ansible-galaxy collection build --output-path ee-collections .
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v1
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Every push to a release branch gets a readable build tag,
+      # <kubespray version>.<run number> (e.g. 2.27.1.43), which Terraform
+      # pins (DO-404). The version comes from galaxy.yml, and the branch must be
+      # named for it, so master and mismatched branches get no build tag. A
+      # re-run keeps its run number, so refuse to overwrite an existing tag: a
+      # pinned image must never change.
+      - name: Choose the build tag
+        if: github.event_name == 'push'
+        id: build-tag
+        run: |
+          KUBESPRAY_VERSION="$(sed -n 's/^version: *//p' galaxy.yml)"
+          if [ "${{ github.ref_name }}" != "${KUBESPRAY_VERSION}" ]; then
+            echo "Branch ${{ github.ref_name }} isn't kubespray ${KUBESPRAY_VERSION}'s release branch; no build tag"
+            exit 0
+          fi
+          BUILD_TAG="${KUBESPRAY_VERSION}.${GITHUB_RUN_NUMBER}"
+          if docker manifest inspect "ghcr.io/${OWNER}/kubespray-ee:${BUILD_TAG}" >/dev/null 2>&1; then
+            echo "::error::kubespray-ee:${BUILD_TAG} already exists (re-run?); push a new commit for a new build number"
+            exit 1
+          fi
+          echo "build_tag=${BUILD_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "🏷️ This build is kubespray-ee:${BUILD_TAG}"
+
+      - name: Extract metadata for Docker
+        id: meta
+        uses: docker/metadata-action@v4
+        with:
+          images: ghcr.io/${{ env.OWNER }}/kubespray-ee
+          tags: |
+            type=sha,format=short,prefix=sha-
+            type=ref,event=branch,enable=${{ github.event_name == 'push' }}
+            type=raw,value=${{ steps.build-tag.outputs.build_tag }},enable=${{ steps.build-tag.outputs.build_tag != '' }}
+
+      - name: Check if image exists (for pushes)
+        if: github.event_name == 'push'
+        id: check-image
+        run: |
+          # Use short SHA to match what metadata action creates
+          SHORT_SHA="${{ github.sha }}"
+          SHORT_SHA="${SHORT_SHA:0:7}"
+
+          echo "🔍 Checking for image with current SHA: ${SHORT_SHA}"
+          if docker pull ghcr.io/${{ env.OWNER }}/kubespray-ee:sha-${SHORT_SHA}; then
+            echo "image_exists=true" >> $GITHUB_OUTPUT
+            echo "short_sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
+            echo "source_sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
+            echo "✅ Found existing image for current SHA ${SHORT_SHA}"
+          else
+            echo "image_exists=false" >> $GITHUB_OUTPUT
+            echo "short_sha=${SHORT_SHA}" >> $GITHUB_OUTPUT
+            echo "source_sha=" >> $GITHUB_OUTPUT
+            echo "❌ No existing image found for SHA ${SHORT_SHA}, will build"
+          fi
+
+      - name: Build Ansible Image
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' &&
+          steps.check-image.outputs.image_exists == 'false')
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+
+          echo "🔨 Building new image tagged with sha-${SHORT_SHA}..."
+          ansible-builder build \
+            --tag=ghcr.io/${{ env.OWNER }}/kubespray-ee:sha-${SHORT_SHA} \
+            --container-runtime=docker
+
+          # Also tag with the branch name on pushes, so both tags exist
+          # locally. A pull request's ref name (e.g. 7/merge) isn't a valid
+          # image tag, and PR images aren't pushed anyway.
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "🏷️ Tagging image with ref: ${{ github.ref_name }}"
+            docker tag ghcr.io/${{ env.OWNER }}/kubespray-ee:sha-${SHORT_SHA} \
+                      ghcr.io/${{ env.OWNER }}/kubespray-ee:${{ github.ref_name }}
+          fi
+
+      - name: Re-tag existing image
+        if: github.event_name == 'push' && steps.check-image.outputs.image_exists ==
+          'true'
+        run: |
+          echo "🏷️ Re-tagging existing image with branch name..."
+          # Tag the existing SHA image with the branch name using the source SHA we found
+          SOURCE_SHA="${{ steps.check-image.outputs.source_sha }}"
+          TARGET_SHA="${{ steps.check-image.outputs.short_sha }}"
+
+          # If we found the image under a different SHA, tag it with the current SHA first
+          if [ "${SOURCE_SHA}" != "${TARGET_SHA}" ]; then
+            echo "📋 Tagging source image sha-${SOURCE_SHA} as sha-${TARGET_SHA}"
+            docker tag ghcr.io/${{ env.OWNER }}/kubespray-ee:sha-${SOURCE_SHA} \
+                       ghcr.io/${{ env.OWNER }}/kubespray-ee:sha-${TARGET_SHA}
+          fi
+
+          # Tag with the branch name
+          echo "🏷️ Tagging as branch: ${{ github.ref_name }}"
+          docker tag ghcr.io/${{ env.OWNER }}/kubespray-ee:sha-${SOURCE_SHA} \
+                     ghcr.io/${{ env.OWNER }}/kubespray-ee:${{ github.ref_name }}
+
+      # Both the build and re-tag paths leave the image as sha-<commit>.
+      - name: Tag the build number
+        if: steps.build-tag.outputs.build_tag != ''
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          docker tag "ghcr.io/${OWNER}/kubespray-ee:sha-${SHORT_SHA}" \
+                     "ghcr.io/${OWNER}/kubespray-ee:${{ steps.build-tag.outputs.build_tag }}"
+
+      # Pull requests only check that the image builds. Publishing their
+      # test-merge builds is how sha-1958393 (PR #5 merged into 2.26.0, not a
+      # branch build) ended up as every cluster's EE.
+      - name: Push Image to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: redhat-actions/push-to-registry@v2
+        with:
+          image: ghcr.io/${{ env.OWNER }}/kubespray-ee
+          tags: ${{ steps.meta.outputs.tags }}
+          registry: ghcr.io/${{ env.OWNER }}
